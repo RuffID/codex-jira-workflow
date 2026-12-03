@@ -168,7 +168,17 @@ function Set-JiraInlineUploadDimensions {
 }
 
 function Get-JiraResolvedDescriptionImages {
-    param($Description, [array]$Files, [string]$Marker)
+    param($Description, [array]$Files, [string]$Marker, [switch]$HasExistingDescription)
+    $descriptionHash = Get-JiraDescriptionHash $Description
+    if ($HasExistingDescription) {
+        if ($Description -isnot [Collections.IDictionary] -or $Description['content'] -isnot [array]) { return $null }
+        $nodes = $Description['content']
+        $markerNodes = @(for ($i = 0; $i -lt $nodes.Count; $i++) {
+            if ($nodes[$i]['type'] -ceq 'paragraph' -and (ConvertFrom-JiraDocument @{ content = @($nodes[$i]) }) -ceq $Marker) { $i }
+        })
+        if ($markerNodes.Count -ne 1) { return $null }
+        $Description = @{ type = 'doc'; version = 1; content = $nodes[$markerNodes[0]..($nodes.Count - 1)] }
+    }
     if ($Description -isnot [Collections.IDictionary] -or $Description['type'] -cne 'doc' -or $Description['version'] -ne 1 -or (ConvertFrom-JiraDocument $Description).Trim() -cne $Marker) { return $null }
     $blocks = @(Get-JiraCommentImageBlocks $Description)
     if ($Files.Count -eq 0 -or $blocks.Count -ne $Files.Count) { return $null }
@@ -186,7 +196,7 @@ function Get-JiraResolvedDescriptionImages {
         $image.content[0].attrs.alt = $Files[$i].filename
         $image
     })
-    return @{ descriptionHash = Get-JiraDescriptionHash $Description; images = $images }
+    return @{ descriptionHash = $descriptionHash; images = $images }
 }
 
 function Get-JiraVerifiedInlineUploads {
@@ -199,6 +209,57 @@ function Get-JiraVerifiedInlineUploads {
         $attachment = Get-JiraImageCommentAttachment $Issue $upload.result.attachmentId
         if ($attachment.filename -cne $file.filename -or $attachment.size -ne $file.size) { throw 'The uploaded image changed before description publication.' }
         $file
+    }
+}
+
+function Get-JiraWikiDescription {
+    param($Context, [string]$IssueKey)
+    $issue = Invoke-JiraJson $Context 'GET' "issue/${IssueKey}?fields=description" -WikiDescription
+    if ($issue['key'] -cne $IssueKey -or -not $issue['fields'].Contains('description')) { throw 'Jira did not return the wiki description for the selected issue.' }
+    $wiki = $issue['fields']['description']
+    if ($null -ne $wiki -and $wiki -isnot [string]) { throw 'Jira did not return a wiki description string.' }
+    return [string]$wiki
+}
+
+function Get-JiraExistingDescriptionImages {
+    param($Context, $Issue, $Description, [array]$AttachmentIds, [string]$StatePath)
+    if ($AttachmentIds.Count -eq 0 -or @($AttachmentIds | Sort-Object -Unique).Count -ne $AttachmentIds.Count) {
+        throw 'attachmentIds must be a nonempty array of unique existing Jira attachment IDs.'
+    }
+    $images = @(foreach ($attachmentId in $AttachmentIds) {
+        if ($attachmentId -isnot [string]) { throw 'Each attachment ID must be a string.' }
+        $image = Get-JiraImageCommentAttachment $Issue $attachmentId
+        if ($image.mimeType -ceq 'image/webp' -or $image.size -le 0 -or $image.size -gt 500000000) { throw 'Select a nonempty PNG, JPEG or GIF of at most 500,000,000 bytes.' }
+        if (@(Get-JiraCommentImageBlocks $Description | Where-Object { $_['content'][0]['attrs']['alt'] -ceq $image.filename }).Count) {
+            throw 'The selected image is already embedded in the description.'
+        }
+        @{ attachment = $image; filename = $image.filename }
+    })
+    foreach ($image in $images) {
+        $path = Join-Path $StatePath ('codex-jira-image-' + [guid]::NewGuid().ToString('N'))
+        try {
+            Save-JiraAttachmentContent $Context $image.attachment.id $path $image.attachment.size
+            $file = @{ path = $path; filename = $image.filename }
+            Set-JiraInlineUploadDimensions @($file)
+            $image.width = $file.width
+            $image.height = $file.height
+        } finally {
+            if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
+        }
+    }
+    return ,$images
+}
+
+function Get-JiraDescriptionStepImages {
+    param($Issue, $Request, $Operation, $Step)
+    if (-not $Step.Contains('existingImages')) {
+        Get-JiraVerifiedInlineUploads $Issue $Request $Operation
+        return
+    }
+    foreach ($image in $Step.existingImages) {
+        $current = Get-JiraImageCommentAttachment $Issue $image.attachment.id
+        if ((Get-JiraValueHash $current) -cne (Get-JiraValueHash $image.attachment)) { throw 'A selected image changed after preparation.' }
+        $image
     }
 }
 
@@ -290,22 +351,40 @@ function New-JiraIssueWorkflowProposal {
             $attachmentInput = $InputData
         }
         'description' {
-            Assert-JiraInputKeys $InputData @('issueKey', 'text', 'attachmentId', 'resizeExisting')
-            if ($InputData['text'] -isnot [string] -or [string]::IsNullOrWhiteSpace($InputData['text'])) { throw 'Description text must be a nonempty string.' }
+            Assert-JiraInputKeys $InputData @('issueKey', 'text', 'attachmentId', 'resizeExisting', 'attachmentIds', 'replaceAttachmentLinks')
+            $insertAttachments = $InputData.Contains('attachmentIds')
+            if ($insertAttachments -and ($InputData['attachmentIds'] -isnot [array] -or $InputData.Contains('attachmentId') -or $InputData.Contains('resizeExisting'))) {
+                throw 'Specify attachmentIds as a JSON array, without attachmentId or resizeExisting.'
+            }
+            if ($InputData.Contains('replaceAttachmentLinks') -and (-not $insertAttachments -or $InputData['replaceAttachmentLinks'] -isnot [bool])) {
+                throw 'replaceAttachmentLinks must be a boolean and requires attachmentIds.'
+            }
+            if (($InputData.Contains('text') -and $InputData['text'] -isnot [string]) -or (-not $insertAttachments -and [string]::IsNullOrWhiteSpace($InputData['text']))) { throw 'Description text must be a nonempty string.' }
             if ($InputData.Contains('resizeExisting') -and $InputData['resizeExisting'] -isnot [bool]) { throw 'resizeExisting must be a boolean.' }
             $resizeExisting = $InputData['resizeExisting'] -eq $true
             if ($resizeExisting -and -not $InputData.Contains('attachmentId')) { throw 'Specify attachmentId to resize an image below the supplied caption.' }
             $key = [string]$InputData['issueKey']
             $descriptionFields = @('project', 'description')
-            if ($InputData.Contains('attachmentId')) { $descriptionFields += 'attachment' }
+            if ($insertAttachments -or $InputData.Contains('attachmentId')) { $descriptionFields += 'attachment' }
             $issue = Get-JiraChangeIssue $Context $Binding $key -Fields $descriptionFields
             $baseDescription = $issue.fields['description']
             Assert-JiraChangeDocument $baseDescription
             $placement = 'description'
-            $text = $InputData.text
+            $text = [string]$InputData['text']
             $rendering = 'text'
             $descriptionStep = @{ kind = 'description'; text = $text; baseDescription = $baseDescription }
-            if ($InputData.Contains('attachmentId')) {
+            if ($insertAttachments) {
+                $wiki = Get-JiraWikiDescription $Context $key
+                if ([string]::IsNullOrWhiteSpace($wiki) -and $null -ne $baseDescription -and
+                    @($baseDescription['content'] | Where-Object { $null -ne $_ -and ($_.type -cne 'paragraph' -or $_['content']) }).Count) {
+                    throw 'The wiki description did not contain the existing rich description.'
+                }
+                $images = Get-JiraExistingDescriptionImages $Context $issue $baseDescription $InputData['attachmentIds'] $StatePath
+                $steps.Add(@{ kind = 'resolveDescriptionImages'; initialDescription = $baseDescription; initialWiki = $wiki; marker = "Операция: $id"; existingImages = $images })
+                $descriptionStep.imagesFromStep = 0
+                $descriptionStep.replaceAttachmentLinks = $InputData['replaceAttachmentLinks'] -eq $true
+                $rendering = 'inline-images'
+            } elseif ($InputData.Contains('attachmentId')) {
                 $image = Get-JiraImageCommentAttachment $issue ([string]$InputData['attachmentId'])
                 $source = @(Get-JiraCommentImageBlocks $baseDescription | Where-Object { $_['content'][0]['attrs']['alt'] -ceq $image.filename })
                 if ($resizeExisting) {
@@ -401,6 +480,11 @@ function New-JiraIssueWorkflowProposal {
         progress = @($steps | ForEach-Object { @{ status = 'pending'; result = $null; beforeAttachmentIds = @(); expectedDocument = $null } })
         result = $null
     }
+    if ($steps[0].Contains('existingImages')) {
+        $operation.preview.images = @($steps[0].existingImages | ForEach-Object { $_.attachment })
+        $operation.preview.replaceAttachmentLinks = $steps[1].replaceAttachmentLinks
+        $operation.preview.inlineImages = $true
+    }
     if ($null -ne $image) { $operation.preview.image = $image }
     if ($null -ne $imageBlock) {
         $operation.preview.imageLayout = $imageBlock.attrs
@@ -448,7 +532,16 @@ function New-JiraAttachmentDocument {
         })
         return @{ type = 'doc'; version = 1; content = $content }
     }
-    if ($Step.kind -ceq 'description' -and $null -ne $Step.baseDescription) { $content += @($Step.baseDescription.content) }
+    if ($Step.kind -ceq 'description' -and $null -ne $Step.baseDescription) {
+        $content += @($Step.baseDescription.content)
+        if ($Step.Contains('replaceAttachmentLinks') -and $Step.replaceAttachmentLinks) {
+            $linkHashes = @(foreach ($image in $Request.steps[$Step.imagesFromStep].existingImages) {
+                $url = "$($Context.siteUrl)/rest/api/3/attachment/content/$($image.attachment.id)"
+                Get-JiraValueHash @{ type = 'paragraph'; content = @(@{ type = 'text'; text = $image.filename; marks = @(@{ type = 'link'; attrs = @{ href = $url } }) }) }
+            })
+            $content = @($content | Where-Object { (Get-JiraValueHash $_) -cnotin $linkHashes })
+        }
+    }
     if ($Step.text) { $content += @((ConvertTo-JiraDocument $Step.text).content) }
     if ($Step.Contains('imagesFromStep')) {
         $resolved = $Operation.progress[$Step.imagesFromStep]
@@ -509,7 +602,12 @@ function Invoke-JiraIssueWorkflow {
         $current = Get-JiraChangeIssue $Context $Binding $Request.issueKey
         for ($i = 0; $i -lt $Request.steps.Count; $i++) {
             $step = $Request.steps[$i]
-            if ($step.kind -ceq 'description' -and $Operation.progress[$i].status -cne 'completed' -and (Get-JiraDescriptionHash $current.fields['description']) -cne (Get-JiraDescriptionHash $step.baseDescription)) { throw 'Description changed after preparation; no further mutation was sent. Prepare and review a new append operation.' }
+            if ($step.kind -cne 'description' -or $Operation.progress[$i].status -ceq 'completed') { continue }
+            $expectedHash = Get-JiraDescriptionHash $step.baseDescription
+            if ($step.Contains('imagesFromStep') -and $Operation.progress[$step.imagesFromStep].status -ceq 'completed') {
+                $expectedHash = $Operation.progress[$step.imagesFromStep].result.descriptionHash
+            }
+            if ((Get-JiraDescriptionHash $current.fields['description']) -cne $expectedHash) { throw 'Description changed after preparation; no further mutation was sent. Prepare and review a new append operation.' }
         }
     }
     foreach ($step in $Request.steps) {
@@ -575,9 +673,14 @@ function Invoke-JiraIssueWorkflow {
             'resolveDescriptionImages' {
                 $issue = Get-JiraChangeIssue $Context $Binding $key -Fields @('project', 'description', 'attachment')
                 if ((Get-JiraDescriptionHash $issue.fields['description']) -cne (Get-JiraDescriptionHash $step.initialDescription)) { throw 'The initial description changed; image resolution was not sent.' }
-                $uploads = @(Get-JiraVerifiedInlineUploads $issue $Request $Operation)
-                $references = @($uploads | ForEach-Object { '!{0}|alt="{0}"!' -f $_.filename })
-                $body = @{ fields = @{ description = ((@($step.marker) + $references) -join "`n`n") } }
+                $images = @(Get-JiraDescriptionStepImages $issue $Request $Operation $step)
+                $references = @($images | ForEach-Object { '!{0}|alt="{0}"!' -f $_.filename })
+                $wikiParts = @($step.marker) + $references
+                if ($step.Contains('initialWiki')) {
+                    if ((Get-JiraWikiDescription $Context $key) -cne $step.initialWiki) { throw 'The wiki description changed; image resolution was not sent.' }
+                    if ($step.initialWiki) { $wikiParts = @($step.initialWiki) + $wikiParts }
+                }
+                $body = @{ fields = @{ description = ($wikiParts -join "`n`n") } }
                 $method = 'PUT'; $resource = "issue/$key"; $wikiDescription = $true
             }
             'description' {
@@ -621,9 +724,9 @@ function Invoke-JiraIssueWorkflow {
                 }
                 'resolveDescriptionImages' {
                     $issue = Get-JiraChangeIssue $Context $Binding $key -Fields @('project', 'description', 'attachment')
-                    $uploads = @(Get-JiraVerifiedInlineUploads $issue $Request $Operation)
-                    $result = Get-JiraResolvedDescriptionImages $issue.fields['description'] $uploads $step.marker
-                    if ($null -eq $result) { throw 'Jira did not return valid embedded images for the uploaded files.' }
+                    $images = @(Get-JiraDescriptionStepImages $issue $Request $Operation $step)
+                    $result = Get-JiraResolvedDescriptionImages $issue.fields['description'] $images $step.marker -HasExistingDescription:($step.Contains('existingImages'))
+                    if ($null -eq $result) { throw 'Jira did not return valid embedded images for the selected attachments.' }
                 }
                 'link' {
                     $issue = Get-JiraChangeIssue $Context $Binding $key -Fields @('project', 'issuelinks')
@@ -691,8 +794,8 @@ function Sync-JiraIssueWorkflow {
         }
         'resolveDescriptionImages' {
             $issue = Get-JiraChangeIssue $Context $Binding $key -Fields @('project', 'description', 'attachment')
-            $uploads = @(Get-JiraVerifiedInlineUploads $issue $Request $Operation)
-            $result = Get-JiraResolvedDescriptionImages $issue.fields['description'] $uploads $step.marker
+            $images = @(Get-JiraDescriptionStepImages $issue $Request $Operation $step)
+            $result = Get-JiraResolvedDescriptionImages $issue.fields['description'] $images $step.marker -HasExistingDescription:($step.Contains('existingImages'))
         }
         'upload' {
             $issue = Get-JiraChangeIssue $Context $Binding $key -Fields @('project', 'attachment')

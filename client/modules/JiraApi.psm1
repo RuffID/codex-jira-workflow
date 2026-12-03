@@ -62,8 +62,11 @@ function Send-JiraHttp {
         $apiBase = $apiBase -creplace '/rest/api/3/\z', '/rest/api/2/'
     }
     if ($WikiDescription) {
-        if ($WikiComment -or $Method -cne 'PUT' -or $Resource -cnotmatch '^issue/[A-Z][A-Z0-9_]*-[1-9][0-9]*\z' -or $apiBase -cnotmatch '/rest/api/3/\z' -or $Body -isnot [Collections.IDictionary] -or $Body['fields'] -isnot [Collections.IDictionary] -or $Body['fields']['description'] -isnot [string]) {
-            throw 'REST v2 issue editing is limited to the reviewed wiki description.'
+        $read = $Method -ceq 'GET' -and $Resource -cmatch '^issue/[A-Z][A-Z0-9_]*-[1-9][0-9]*\?fields=description\z' -and $null -eq $Body
+        $write = $Method -ceq 'PUT' -and $Resource -cmatch '^issue/[A-Z][A-Z0-9_]*-[1-9][0-9]*\z' -and
+            $Body -is [Collections.IDictionary] -and $Body['fields'] -is [Collections.IDictionary] -and $Body['fields']['description'] -is [string]
+        if ($WikiComment -or $Stream -or $apiBase -cnotmatch '/rest/api/3/\z' -or (-not $read -and -not $write)) {
+            throw 'REST v2 issue access is limited to reading and editing the wiki description.'
         }
         $apiBase = $apiBase -creplace '/rest/api/3/\z', '/rest/api/2/'
     }
